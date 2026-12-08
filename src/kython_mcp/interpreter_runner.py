@@ -50,7 +50,6 @@ class AsyncInterpreterRunner:
 
         self._stdin_lock = threading.Lock()
         self._stop = False
-        self._stderr_lines: List[str] = []
 
         self._running = False
         self._cell_id = 0
@@ -68,7 +67,6 @@ class AsyncInterpreterRunner:
         self._active_source: Optional[str] = None
 
         # 事件流 (支持多订阅者的广播)
-        self.events: asyncio.Queue = asyncio.Queue()
         self._event_subscribers: List[asyncio.Queue] = []
 
         self._start_process()
@@ -256,7 +254,6 @@ class AsyncInterpreterRunner:
         elif msg_type == "process_stderr":
             if self._output_secrets:
                 self._current_buf["stderr"].append(msg.get("chunk", ""))
-            self._stderr_lines.append(msg.get("chunk", ""))
         elif msg_type == "cell_start":
             self._current_buf = {"stdout": [], "stderr": [], "result": []}
             self._last_exc = None
@@ -284,7 +281,6 @@ class AsyncInterpreterRunner:
         elif msg_type == "cell_rejected":
             pass
 
-        await self.events.put(msg)
         for subscriber in self._event_subscribers:
             try:
                 subscriber.put_nowait(msg)
@@ -485,16 +481,17 @@ class AsyncInterpreterRunner:
         self._request_reader_stop()
         self._stdout_thread.join()
         self._stderr_thread.join()
-        self._terminate_process()
-        if self._proc is None:
-            return
-        for stream in (self._proc.stdin, self._proc.stdout, self._proc.stderr):
-            if stream is None:
-                continue
-            try:
-                stream.close()
-            except (OSError, ValueError):
-                pass
+        try:
+            self._terminate_process()
+        finally:
+            if self._proc is not None:
+                for stream in (self._proc.stdin, self._proc.stdout, self._proc.stderr):
+                    if stream is None:
+                        continue
+                    try:
+                        stream.close()
+                    except (OSError, ValueError):
+                        pass
 
     def _terminate_process(self) -> None:
         """Stop the worker process; ``close()`` closes the pipes once this returns."""
@@ -511,19 +508,27 @@ class AsyncInterpreterRunner:
                 self._proc.poll()
                 try:
                     os.killpg(self._proc.pid, group_signal)
-                except ProcessLookupError:
+                except (ProcessLookupError, PermissionError):
                     break
                 if group_signal == signal.SIGTERM:
                     time.sleep(0.1)
-            self._proc.wait(timeout=1)
+            try:
+                self._proc.wait(timeout=1)
+            except subprocess.TimeoutExpired:
+                try:
+                    self._proc.kill()
+                    self._proc.wait(timeout=1)
+                except (OSError, subprocess.TimeoutExpired):
+                    pass
             return
         try:
             self._proc.terminate()
             self._proc.wait(timeout=1)
-        except Exception:
+        except (OSError, subprocess.TimeoutExpired):
             try:
                 self._proc.kill()
-            except Exception:
+                self._proc.wait(timeout=1)
+            except (OSError, subprocess.TimeoutExpired):
                 pass
 
     def __enter__(self):

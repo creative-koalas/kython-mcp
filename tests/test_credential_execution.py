@@ -87,6 +87,7 @@ async def test_execute_masks_running_chunks_exceptions_events_and_durable_receip
         )
         assert result["state"] == "running"
         runner = service._running[execution_id][0].runner
+        subscriber = runner.subscribe_events()
         await asyncio.sleep(.08)
         running = await service.execution(execution_id)
         assert secret[:12] not in running["cell"]["stdout"]
@@ -95,10 +96,10 @@ async def test_execute_masks_running_chunks_exceptions_events_and_durable_receip
         assert secret not in str(completed)
         assert "[REDACTED]" in completed["cell"]["exception"]
         events = []
-        while not runner.events.empty():
-            events.append(runner.events.get_nowait())
+        while not subscriber.empty():
+            events.append(subscriber.get_nowait())
+        assert events
         assert secret not in str(events)
-        assert secret not in str(runner._stderr_lines)
     finally:
         await service.close()
     assert secret.encode() not in database.read_bytes()
@@ -243,3 +244,36 @@ async def test_bound_execution_reaps_inherited_environment_process_group() -> No
             except ProcessLookupError:
                 pass
         await service.close()
+
+
+@pytest.mark.asyncio
+async def test_isolated_close_closes_pipes_on_killpg_eperm_and_wait_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from kython_mcp.interpreter_runner import AsyncInterpreterRunner
+
+    runner = AsyncInterpreterRunner(
+        name="eperm-timeout", loop=asyncio.get_running_loop(), isolated_process_group=True
+    )
+    proc = runner._proc
+    real_wait = proc.wait
+    wait_calls = 0
+
+    def fail_killpg(_pid: int, _sig: int) -> None:
+        raise PermissionError("simulated EPERM")
+
+    def timeout_once(timeout: float | None = None) -> int:
+        nonlocal wait_calls
+        wait_calls += 1
+        if wait_calls == 1:
+            raise subprocess.TimeoutExpired(cmd="worker", timeout=timeout or 1)
+        return real_wait(timeout=timeout)
+
+    monkeypatch.setattr(os, "killpg", fail_killpg)
+    monkeypatch.setattr(proc, "wait", timeout_once)
+    runner.close()
+
+    assert proc.poll() is not None
+    assert proc.stdin is not None and proc.stdin.closed
+    assert proc.stdout is not None and proc.stdout.closed
+    assert proc.stderr is not None and proc.stderr.closed

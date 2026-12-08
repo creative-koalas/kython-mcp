@@ -18,7 +18,6 @@ packages = ["src/kython_mcp"]
 cython-targets = [
     "src/kython_mcp/executions.py",
     "src/kython_mcp/interpreter_runner.py",
-    "src/kython_mcp/local_log.py",
     "src/kython_mcp/native.py",
     "src/kython_mcp/redaction.py",
     "src/kython_mcp/utils.py",
