@@ -2,32 +2,50 @@ import json
 import os
 import queue
 import signal
+import socket
 import sys
 import threading
 import time
 import traceback
+from contextlib import ExitStack
+
+_control = socket.socket(fileno=int(sys.argv.pop()))
+_control.set_inheritable(False)
+_send_lock = threading.Lock()
 
 
-def _send(msg: dict) -> None:
-    sys.__stdout__.write(json.dumps(msg, ensure_ascii=False) + "\n")
-    sys.__stdout__.flush()
+def _detach_control() -> None:
+    # CLOEXEC doesn't cover fork without exec. The reader's makefile also
+    # holds the socket, so close the actual descriptor in the child.
+    if _control.fileno() >= 0:
+        os.close(_control.detach())
 
 
-class _QueueWriter:
-    def __init__(self, kind: str):
-        self.kind = kind
+os.register_at_fork(after_in_child=_detach_control)
 
-    def write(self, s: str) -> int:
-        if not s:
-            return 0
-        _send({"type": self.kind, "chunk": s})
-        return len(s)
 
-    def flush(self) -> None:
-        return None
+def _send(msg: dict, fds: tuple[int, ...] = ()) -> None:
+    frame = (json.dumps(msg, ensure_ascii=False) + "\n").encode("utf-8", errors="replace")
+    with _send_lock:
+        if fds:
+            sent = socket.send_fds(_control, [frame], fds)
+            frame = frame[sent:]
+        if frame:
+            _control.sendall(frame)
 
-    def isatty(self) -> bool:
-        return False
+
+def _start_cell(cell_id: int) -> None:
+    # A background process retains the old write ends. It cannot contribute
+    # output to a later cell even if the same interpreter is reused.
+    with ExitStack() as pipes:
+        readers = []
+        for target in (1, 2):
+            read_fd, write_fd = os.pipe()
+            pipes.callback(os.close, read_fd)
+            pipes.callback(os.close, write_fd)
+            os.dup2(write_fd, target)
+            readers.append(read_fd)
+        _send({"type": "cell_start", "cell_id": cell_id}, tuple(readers))
 
 
 class _QueueReader:
@@ -109,11 +127,14 @@ cell_idle = threading.Event()
 cell_idle.set()
 _globals = {"__name__": "__main__", "__package__": None}
 
-sys.stdout = _QueueWriter("stdout")
-sys.stderr = _QueueWriter("stderr")
+# The runner starts Python with -u. Python, native code and subprocesses
+# write to the same pipes in order, without taking the control channel lock.
+sys.stdout.reconfigure(encoding="utf-8", errors="surrogateescape")
+sys.stderr.reconfigure(encoding="utf-8", errors="surrogateescape")
+
 
 def _displayhook(value):
-    if value is None:
+    if value is None or _control.fileno() < 0:
         return
     _send({"type": "result", "repr": repr(value)})
 
@@ -124,7 +145,7 @@ sys.stdin = _QueueReader(stdin_queue)
 
 def _run_cell(cell_id: int, source: str, execution_context: str | None = None) -> None:
     cell_idle.clear()
-    _send({"type": "cell_start", "cell_id": cell_id})
+    _start_cell(cell_id)
     t0 = time.perf_counter()
     exc_text = None
 
@@ -140,9 +161,16 @@ def _run_cell(cell_id: int, source: str, execution_context: str | None = None) -
             code = compile(source, "<cell>", "exec")
         exec(code, _globals, _globals)
     except BaseException as exc:
+        if _control.fileno() < 0:
+            raise  # Preserve the child's exit status, including SystemExit.
         exc_text = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
     finally:
         os.environ.pop("WORKSPACE_EXECUTION_CONTEXT", None)
+
+    # A forked child can return from exec() too. Only the original worker
+    # can complete this cell or wait for the next one.
+    if _control.fileno() < 0:
+        os._exit(0)
 
     dt_ms = (time.perf_counter() - t0) * 1000.0
     # The parent can submit again as soon as it receives cell_end. Publish
@@ -160,29 +188,29 @@ def _run_cell(cell_id: int, source: str, execution_context: str | None = None) -
 
 def _reader_loop() -> None:
     """Background thread: read control messages from parent and dispatch."""
-    control_in = sys.__stdin__
-    for raw in control_in:
-        if not raw.strip():
-            continue
-        try:
-            msg = json.loads(raw)
-        except json.JSONDecodeError:
-            continue
-        kind = msg.get("type")
-        if kind == "run_cell":
-            if not cell_idle.is_set():
-                _send({"type": "cell_rejected", "cell_id": msg.get("cell_id"), "reason": "busy"})
-            else:
-                cell_queue.put(msg)
-        elif kind == "stdin":
-            stdin_queue.put({"type": "stdin", "chunk": msg.get("chunk", "")})
-        elif kind == "stdin_eof":
-            stdin_queue.put({"type": "stdin_eof"})
-        elif kind == "cancel":
-            os.kill(os.getpid(), signal.SIGINT)
-        elif kind == "close":
-            cell_queue.put(None)  # Sentinel to stop the main loop.
-            break
+    with _control.makefile("rb") as control_in:
+        for raw in control_in:
+            if not raw.strip():
+                continue
+            try:
+                msg = json.loads(raw)
+            except json.JSONDecodeError:
+                continue
+            kind = msg.get("type")
+            if kind == "run_cell":
+                if not cell_idle.is_set():
+                    _send({"type": "cell_rejected", "cell_id": msg.get("cell_id"), "reason": "busy"})
+                else:
+                    cell_queue.put(msg)
+            elif kind == "stdin":
+                stdin_queue.put({"type": "stdin", "chunk": msg.get("chunk", "")})
+            elif kind == "stdin_eof":
+                stdin_queue.put({"type": "stdin_eof"})
+            elif kind == "cancel":
+                os.kill(os.getpid(), signal.SIGINT)
+            elif kind == "close":
+                break
+    cell_queue.put(None)  # A close request or EOF stops the main loop.
 
 
 def main() -> None:
@@ -196,4 +224,5 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    with _control:
+        main()

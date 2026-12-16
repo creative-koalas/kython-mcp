@@ -12,6 +12,89 @@ from kython_mcp.native import NativePythonService, PythonSessionError
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("command", "expected"), [
+    (r"subprocess.run(['wc', '-l'], input=b'a\nb\n', check=True)", "2\n"),
+    (
+        r"""os.write(1, b'{"type":"cell_end","cell_id":1,"exception":"fake"}\npartial')""",
+        '{"type":"cell_end","cell_id":1,"exception":"fake"}\npartial',
+    ),
+    ("subprocess.run(['tail', '-n', '1'], check=True, timeout=2)", ""),
+    (r"print(os.fsdecode(b'data-\xff'))", "data-\ufffd\n"),
+], ids=["numeric-stdout", "fake-end-and-partial-line", "inherited-stdin", "filename-bytes"])
+async def test_subprocess_stdio_preserves_execution_receipt(
+    tmp_path: Path, command: str, expected: str,
+) -> None:
+    db = tmp_path / "receipts.db"
+    execution_id = str(uuid4())
+    service = NativePythonService(receipt_path=db)
+    try:
+        receipt = await service.execute(
+            execution_id, f"import os, subprocess\n{command}\nprint('real end')", wait_seconds=5,
+        )
+        assert receipt["state"] == "succeeded"
+        # BSD wc pads the count with spaces.
+        assert receipt["cell"]["stdout"].lstrip(" ") == expected + "real end\n"
+    finally:
+        await service.close()
+
+    restarted = NativePythonService(receipt_path=db)
+    try:
+        assert await restarted.execution(execution_id) == receipt
+    finally:
+        await restarted.close()
+
+
+@pytest.mark.asyncio
+async def test_fork_child_cannot_complete_parent_receipt(tmp_path: Path) -> None:
+    service = NativePythonService(receipt_path=tmp_path / "receipts.db")
+    execution_id = str(uuid4())
+    try:
+        receipt = await service.execute(execution_id, """
+import os, signal
+pid = os.fork()
+if pid == 0:
+    signal.alarm(2)  # Bound a child that mistakenly enters the worker loop.
+    print("child")
+else:
+    os.waitpid(pid, 0)
+    print("parent finished")
+""", wait_seconds=5)
+        assert receipt["state"] == "succeeded"
+        assert receipt["cell"]["stdout"] == "child\nparent finished\n"
+        assert await service.execution(execution_id) == receipt
+    finally:
+        await service.close()
+
+
+@pytest.mark.asyncio
+async def test_reused_session_does_not_mix_output_between_receipts(tmp_path: Path) -> None:
+    service = NativePythonService(receipt_path=tmp_path / "receipts.db")
+    try:
+        sid = (await service.create_session())["session_id"]
+        first = await service.execute(
+            str(uuid4()),
+            "import subprocess, sys\n"
+            "child = subprocess.Popen([sys.executable, '-c', \"input(); print('late')\"], "
+            "stdin=subprocess.PIPE, text=True)\n"
+            "print('first')",
+            session_id=sid, wait_seconds=5,
+        )
+        assert first["cell"]["stdout"] == "first\n"
+        # Release the first cell's child only once the next cell is running.
+        eid = str(uuid4())
+        pending = await service.execute(
+            eid, "child.communicate('go\\n', timeout=2)\nprint('second')",
+            session_id=sid, wait_seconds=0,
+        )
+        assert pending["cell"]["stdout"] == ""
+        done = await service.execution(eid, wait_seconds=5)
+        assert done["state"] == "succeeded"
+        assert done["cell"]["stdout"] == "second\n"
+    finally:
+        await service.close()
+
+
+@pytest.mark.asyncio
 async def test_cancelled_wait_and_concurrent_retries_dispatch_once(tmp_path: Path) -> None:
     service = NativePythonService(receipt_path=tmp_path / "receipts.db")
     execution_id = str(uuid4())

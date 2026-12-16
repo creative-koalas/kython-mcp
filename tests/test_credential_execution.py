@@ -79,8 +79,9 @@ async def test_execute_masks_running_chunks_exceptions_events_and_durable_receip
             "import os, time, sys\nvalue = os.environ['BOUND_TEXT']\n"
             "sys.stdout.write(value[:12]); sys.stdout.flush()\n"
             "time.sleep(.15)\n"
-            "sys.stdout.write(value[12:] + '\\n'); sys.stdout.flush()\n"
-            "os.write(2, (value + '\\n').encode())\n"
+            "os.write(1, (value[12:] + '\\n').encode())\n"
+            "os.write(1, ('tail:' + value).encode())\n"
+            "os.write(2, value.encode())\n"
             "raise ValueError(value)",
             execution_env={"BOUND_TEXT": secret}, output_secrets=(secret,),
             binding_fingerprint="metadata-only-two", wait_seconds=0,
@@ -94,6 +95,8 @@ async def test_execute_masks_running_chunks_exceptions_events_and_durable_receip
         completed = await service.execution(execution_id, wait_seconds=3)
         assert completed["state"] == "failed"
         assert secret not in str(completed)
+        assert completed["cell"]["stdout"] == "[REDACTED]\ntail:[REDACTED]"
+        assert completed["cell"]["stderr"] == "[REDACTED]"
         assert "[REDACTED]" in completed["cell"]["exception"]
         events = []
         while not subscriber.empty():
@@ -274,6 +277,6 @@ async def test_isolated_close_closes_pipes_on_killpg_eperm_and_wait_timeout(
     runner.close()
 
     assert proc.poll() is not None
-    assert proc.stdin is not None and proc.stdin.closed
-    assert proc.stdout is not None and proc.stdout.closed
-    assert proc.stderr is not None and proc.stderr.closed
+    assert runner._control.fileno() == -1
+    assert not runner._reader.is_alive()
+    assert proc.stdin is proc.stdout is proc.stderr is None

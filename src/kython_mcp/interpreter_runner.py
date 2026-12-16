@@ -4,23 +4,26 @@ Each session spawns its own Python process, enabling custom Python executables.
 """
 
 import asyncio
+import codecs
+import fcntl
 import json
 import os
 import select
 import signal
+import socket
 import subprocess
+import termios
 import threading
 import time
-from collections.abc import Iterator
+from array import array
 from dataclasses import dataclass
 from pathlib import Path
-from typing import IO, Dict, List, Optional
+from typing import Dict, List, Optional
 
 from .redaction import SecretRedactor
 
-# A reader checks `_stop` after every poll, so this is also the bound on how long
-# stop-then-join can take.
-_READER_POLL_SECONDS = 0.2
+# A detached child may keep a pipe open after the worker exits.
+_READER_POLL_MS = 200
 
 
 class BusyError(RuntimeError):
@@ -46,9 +49,11 @@ class AsyncInterpreterRunner:
         self._output_secrets = output_secrets
         self._isolated_process_group = isolated_process_group
         self._process_group_closed = False
-        self._redactors: dict[str, SecretRedactor] = {}
+        self._redactors = {
+            key: SecretRedactor(output_secrets) for key in ("stdout", "stderr", "result")
+        }
 
-        self._stdin_lock = threading.Lock()
+        self._control_lock = threading.Lock()
         self._stop = False
 
         self._running = False
@@ -85,95 +90,105 @@ class AsyncInterpreterRunner:
             else Path(__file__).with_name("worker.py")
         )
 
-        self._proc = subprocess.Popen(
-            [python_executable, "-u", str(worker_path)],
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            bufsize=1,
-            env={**os.environ, **self._execution_env} if self._execution_env is not None else None,
-            start_new_session=self._isolated_process_group,
-        )
-        # Only the worker owns the injected environment after startup.
-        self._execution_env = None
-
-        self._stdout_thread = threading.Thread(
-            target=self._stdout_reader_loop, daemon=True
-        )
-        self._stderr_thread = threading.Thread(
-            target=self._stderr_reader_loop, daemon=True
-        )
-        self._stdout_thread.start()
-        self._stderr_thread.start()
-
-    # ---------- Reader loops ----------
-    def _iter_lines(self, stream: IO[str] | None) -> Iterator[str]:
-        """Yield lines from a reader pipe without ever waiting on an EOF that may not come.
-
-        Two rules this exists for:
-
-        * A cell can leave a detached process holding the pipe's write end, so the pipe
-          may never reach EOF. ``select`` bounds every wait, which is what makes
-          ``_request_reader_stop()`` effective instead of a flag nobody observes.
-        * A concurrent ``close()`` on a buffered wrapper waits for the reader sitting in
-          it, so readers must not park inside ``readline()``. Raw ``os.read`` keeps the
-          buffered wrapper out of the read path entirely.
-
-        Line framing matches ``readline()``: complete lines keep their terminator, and a
-        trailing partial line is yielded as-is — both at EOF (the worker died mid-line)
-        and when ``_stop`` arrives, so nothing the worker already wrote is dropped.
-
-        Requires a POSIX ``select`` on the pipe fds: workspace agents run in Linux
-        containers, and macOS is fine for development; Windows pipes are not supported.
-        """
-        if stream is None:
-            return
+        self._control, child = socket.socketpair()
         try:
-            fd = stream.fileno()
+            with child:
+                self._proc = subprocess.Popen(
+                    [python_executable, "-u", str(worker_path), str(child.fileno())],
+                    pass_fds=(child.fileno(),),
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    env={**os.environ, **self._execution_env} if self._execution_env is not None else None,
+                    start_new_session=self._isolated_process_group,
+                )
+        except BaseException:
+            self._control.close()
+            raise
+        finally:
+            # Only the worker owns the injected environment after startup.
+            self._execution_env = None
+
+        self._reader = threading.Thread(target=self._reader_loop, daemon=True)
+        self._reader.start()
+
+    def _reader_loop(self) -> None:
+        """Order worker frames and raw output on one reader, without waiting for pipe EOF."""
+        decoder = codecs.getincrementaldecoder("utf-8")
+        outputs: dict[int, tuple[str, codecs.IncrementalDecoder]] = {}
+        # The two pipe descriptors can arrive before the complete start frame.
+        pipes: list[int] = []
+        control_fd = self._control.fileno()
+        poll = select.poll()
+        poll.register(control_fd, select.POLLIN)
+
+        def read_output(fd: int, *, final: bool = False) -> None:
+            kind, stream_decoder = outputs[fd]
+            if final:
+                # A detached child can keep writing. Drain only the bytes already
+                # queued at cell_end, including a final line without a newline.
+                queued = array("i", [0])
+                fcntl.ioctl(fd, termios.FIONREAD, queued)
+                data = os.read(fd, queued[0]) if queued[0] else b""
+            else:
+                data = os.read(fd, 65536)
+            if final or not data:
+                poll.unregister(fd)
+                del outputs[fd]
+            text = stream_decoder.decode(data, final=final or not data)
+            if text:
+                self._publish({"type": kind, "chunk": text})
+
+        pending = bytearray()
+        try:
+            while not self._stop:
+                ready = {fd for fd, _ in poll.poll(_READER_POLL_MS)}
+                if control_fd in ready:
+                    ready.remove(control_fd)
+                    chunk, fds, _, _ = socket.recv_fds(self._control, 65536, 2)
+                    pipes.extend(fds)
+                    for fd in fds:
+                        os.set_inheritable(fd, False)
+                    if not chunk:
+                        break
+                    pending.extend(chunk)
+                    if b"\n" not in chunk:
+                        continue
+                    frames = pending.split(b"\n")
+                    pending = frames.pop()
+                    for frame in frames:
+                        msg = json.loads(frame)
+                        if not isinstance(msg, dict) or not isinstance(msg.get("type"), str):
+                            return
+                        if msg["type"] == "cell_start":
+                            if len(pipes) != 2 or outputs:
+                                return
+                            for fd, kind in zip(pipes, ("stdout", "stderr"), strict=True):
+                                outputs[fd] = (kind, decoder(errors="replace"))
+                                poll.register(fd, select.POLLIN)
+                        elif msg["type"] == "cell_end":
+                            for fd in tuple(outputs):
+                                read_output(fd, final=True)
+                            while pipes:
+                                os.close(pipes.pop())
+                            # The drain consumed any pipe readiness from this poll.
+                            ready.clear()
+                        self._publish(msg)
+                for fd in ready:
+                    read_output(fd)
         except (OSError, ValueError):
+            # A broken control channel cannot supply a trustworthy result.
             return
-        buffer = b""
-        while not self._stop:
-            try:
-                ready, _, _ = select.select([fd], [], [], _READER_POLL_SECONDS)
-            except (OSError, ValueError):
-                break
-            if not ready:
-                continue
-            try:
-                chunk = os.read(fd, 65536)
-            except (BlockingIOError, InterruptedError):
-                continue
-            except OSError:
-                break
-            if not chunk:
-                break
-            buffer += chunk
-            while b"\n" in buffer:
-                raw, buffer = buffer.split(b"\n", 1)
-                yield raw.decode("utf-8", errors="replace") + "\n"
-        if buffer:
-            yield buffer.decode("utf-8", errors="replace")
+        finally:
+            for fd in pipes:
+                os.close(fd)
+            if not self._stop:
+                self._control.close()
+                self._loop.call_soon_threadsafe(self._worker_exited)
 
     def _publish(self, msg: dict) -> None:
-        """Hand one worker message to the loop, tagged with its session."""
         msg["session"] = self.name
-        self._loop.call_soon_threadsafe(asyncio.create_task, self._handle_msg(msg))
-
-    def _stdout_reader_loop(self) -> None:
-        for line in self._iter_lines(self._proc.stdout):
-            if not self._output_secrets:
-                line = line.strip()
-            if not line.strip():
-                continue
-            try:
-                msg = json.loads(line)
-            except json.JSONDecodeError:
-                msg = {"type": "process_stdout", "chunk": line}
-            self._publish(msg)
-        if not self._stop:
-            self._loop.call_soon_threadsafe(self._worker_exited)
+        self._loop.call_soon_threadsafe(self._handle_msg, msg)
 
     def _worker_exited(self) -> None:
         # EOF without cell_end supplies no evidence of the execution outcome.
@@ -181,21 +196,10 @@ class AsyncInterpreterRunner:
         self._running = False
         self._cell_done.set()
 
-    def _stderr_reader_loop(self) -> None:
-        for line in self._iter_lines(self._proc.stderr):
-            self._publish({"type": "process_stderr", "chunk": line})
-
     def _send_control(self, payload: dict) -> None:
-        if not self._proc or not self._proc.stdin:
-            return
-        line = json.dumps(payload, ensure_ascii=False)
-        try:
-            with self._stdin_lock:
-                self._proc.stdin.write(line + "\n")
-                self._proc.stdin.flush()
-        except ValueError as exc:
-            # A closed stream raises ValueError, not OSError; callers only know BrokenPipe.
-            raise BrokenPipeError(str(exc)) from exc
+        frame = (json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8")
+        with self._control_lock:
+            self._control.sendall(frame)
 
     def _request_reader_stop(self) -> None:
         self._stop = True
@@ -203,8 +207,8 @@ class AsyncInterpreterRunner:
             return
         try:
             self._send_control({"type": "close"})
-        except Exception:
-            pass
+        except OSError:
+            return  # The worker already closed its end.
 
     def get_active_source(self) -> Optional[str]:
         return self._active_source
@@ -212,55 +216,31 @@ class AsyncInterpreterRunner:
     def get_cell_source(self, cid: int) -> Optional[str]:
         return self._cell_sources.get(cid)
 
-
-    async def _handle_msg(self, msg: dict):
-        """Apply one worker message to the cell state, then broadcast it.
-
-        Messages arrive either as parsed worker JSON or as a raw ``process_stdout``
-        fallback for a line that was not JSON (teardown cut it in half, or something
-        outside the worker's stdout wrapper wrote to fd 1); neither is an error.
-        """
+    def _handle_msg(self, msg: dict) -> None:
+        """Apply one message on the event loop before processing the next one."""
         msg_type = msg.get("type")
-
-        field = "repr" if msg_type == "result" else "chunk"
-        if msg_type in {"stdout", "stderr", "result", "process_stdout", "process_stderr"}:
-            redactor = self._redactors.setdefault(msg_type, SecretRedactor(self._output_secrets))
-            msg = {**msg, field: redactor.feed(str(msg.get(field) or ""))}
-        if msg_type == "cell_end":
+        if msg_type == "cell_start":
+            self._active_cid = msg["cell_id"]
+        elif msg_type in self._redactors:
+            if self._active_cid is None:
+                return
+            field = "repr" if msg_type == "result" else "chunk"
+            text = self._redactors[msg_type].feed(msg[field])
+            self._current_buf[msg_type].append(text)
+            msg[field] = text
+        elif msg_type == "cell_end":
+            cid = msg["cell_id"]
+            if cid != self._active_cid:
+                return
             for output_type, redactor in self._redactors.items():
                 tail = redactor.feed("", final=True)
-                if not tail:
-                    continue
-                target = "result" if output_type == "result" else (
-                    "stderr" if output_type in {"stderr", "process_stderr"} else "stdout"
-                )
-                self._current_buf[target].append(tail)
+                if tail:
+                    self._current_buf[output_type].append(tail)
             if msg.get("exception") is not None:
-                msg = {
-                    **msg,
-                    "exception": SecretRedactor(self._output_secrets).feed(
-                        str(msg["exception"]), final=True
-                    ),
-                }
-
-        if msg_type == "stdout":
-            self._current_buf["stdout"].append(msg.get("chunk", ""))
-        elif msg_type == "stderr":
-            self._current_buf["stderr"].append(msg.get("chunk", ""))
-        elif msg_type == "result":
-            self._current_buf["result"].append(msg.get("repr", ""))
-        elif msg_type == "process_stdout" and self._output_secrets:
-            self._current_buf["stdout"].append(msg.get("chunk", ""))
-        elif msg_type == "process_stderr":
-            if self._output_secrets:
-                self._current_buf["stderr"].append(msg.get("chunk", ""))
-        elif msg_type == "cell_start":
-            self._current_buf = {"stdout": [], "stderr": [], "result": []}
-            self._last_exc = None
-            self._active_cid = msg.get("cell_id")
-        elif msg_type == "cell_end":
+                msg["exception"] = SecretRedactor(self._output_secrets).feed(
+                    msg["exception"], final=True
+                )
             self._last_exc = msg.get("exception")
-            cid = msg.get("cell_id")
             out = self.get_current_output()
             duration_seconds = None
             if msg.get("timing_ms") is not None:
@@ -278,8 +258,6 @@ class AsyncInterpreterRunner:
             self._worker_thread = None
             self._active_cid = None
             self._active_source = None
-        elif msg_type == "cell_rejected":
-            pass
 
         for subscriber in self._event_subscribers:
             try:
@@ -303,6 +281,9 @@ class AsyncInterpreterRunner:
         if self._running:
             raise BusyError(f"Session {self.name} is already running cell {self._cell_id}")
 
+        # A zero-wait snapshot can be read before the worker sends cell_start.
+        self._current_buf = {"stdout": [], "stderr": [], "result": []}
+        self._last_exc = None
         self._running = True
         self._cell_done = asyncio.Event()
         self._cell_id += 1
@@ -412,23 +393,8 @@ class AsyncInterpreterRunner:
         return cells
 
     async def run_cell(self, source: str, timeout: Optional[float] = None) -> Dict[str, object]:
-        if self._running:
-            raise BusyError(f"Session {self.name} is already running cell {self._cell_id}")
-
-        self._running = True
-        self._cell_done = asyncio.Event()
-        self._cell_id += 1
-        cid = self._cell_id
-
-        self._cell_sources[cid] = source
-        self._active_source = source
-
-        self._send_control({"type": "run_cell", "cell_id": cid, "source": source})
-
-        try:
-            await asyncio.wait_for(self._cell_done.wait(), timeout=timeout)
-        except asyncio.TimeoutError:
-            raise
+        cid = self.start_cell(source)
+        await asyncio.wait_for(self._cell_done.wait(), timeout=timeout)
 
         out = self.get_current_output()
         return {
@@ -472,26 +438,13 @@ class AsyncInterpreterRunner:
         await asyncio.to_thread(self.close)
 
     def close(self):
-        """Stop the readers, the worker, then its pipes — in that order.
-
-        The joins are deliberately unbounded: a reader only ever waits
-        ``_READER_POLL_SECONDS`` before re-checking ``_stop``, and closing a pipe while a
-        reader could still be inside it is how the workspace agent used to wedge.
-        """
+        """Stop the polling reader before closing any descriptors it uses."""
         self._request_reader_stop()
-        self._stdout_thread.join()
-        self._stderr_thread.join()
+        self._reader.join()
         try:
             self._terminate_process()
         finally:
-            if self._proc is not None:
-                for stream in (self._proc.stdin, self._proc.stdout, self._proc.stderr):
-                    if stream is None:
-                        continue
-                    try:
-                        stream.close()
-                    except (OSError, ValueError):
-                        pass
+            self._control.close()
 
     def _terminate_process(self) -> None:
         """Stop the worker process; ``close()`` closes the pipes once this returns."""
