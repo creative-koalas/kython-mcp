@@ -24,9 +24,12 @@ from .redaction import SecretRedactor
 _READER_POLL_MS = 200
 # One read takes everything a pipe can hold.
 _PIPE_READ_SIZE = 1 << 20
-# JSON bytes of one cell's source and output together. The completion event carries
-# both, and Kafka refuses an event above 1 MiB.
+# JSON bytes of one cell's source, output and exception together. The completion event
+# carries them all, and Kafka refuses an event above 1 MiB.
 _CELL_LIMIT = 990_000
+# The caller reads the result only after the interpreter has flushed its files and run its
+# exit handlers. Writing 1 GB there takes about a second; a thread may never finish.
+_EXIT_TIMEOUT_SECONDS = 5
 
 
 def _json_size(text: str) -> int:
@@ -213,11 +216,11 @@ class AsyncInterpreterRunner:
             # A broken control channel cannot supply a trustworthy result.
             return
         finally:
-            for pipe in pipes.values():
-                threading.Thread(target=_discard, args=(pipe,), daemon=True).start()
             if not self._stop:
                 self._control.close()
                 self._loop.call_soon_threadsafe(self._worker_exited)
+            for pipe in pipes.values():
+                threading.Thread(target=_discard, args=(pipe,), daemon=True).start()
 
     def _publish(self, msg: dict) -> None:
         # A process can write faster than the event loop handles its output. Waiting here
@@ -258,9 +261,7 @@ class AsyncInterpreterRunner:
         """Apply one message on the event loop before processing the next one."""
         self._unhandled.release()
         msg_type = msg.get("type")
-        if msg_type == "cell_start":
-            self._active_cid = msg["cell_id"]
-        elif msg_type in self._redactors:
+        if msg_type in self._redactors:
             if self._active_cid is None:
                 return
             field = "repr" if msg_type == "result" else "chunk"
@@ -274,9 +275,10 @@ class AsyncInterpreterRunner:
             for output_type, redactor in self._redactors.items():
                 self._output.append(output_type, redactor.feed("", final=True))
             if msg.get("exception") is not None:
-                msg["exception"] = SecretRedactor(self._output_secrets).feed(
+                self._output.append("exception", SecretRedactor(self._output_secrets).feed(
                     msg["exception"], final=True
-                )
+                ))
+                msg["exception"] = self._output.text("exception")
             self._last_exc = msg.get("exception")
             out = self.get_current_output()
             duration_seconds = None
@@ -318,21 +320,19 @@ class AsyncInterpreterRunner:
         if self._running:
             raise BusyError(f"Session {self.name} is already running cell {self._cell_id}")
 
-        # A zero-wait snapshot can be read before the worker sends cell_start.
-        self._output = _CellOutput(_CELL_LIMIT - _json_size(source))
-        self._last_exc = None
-        self._running = True
-        self._cell_done = asyncio.Event()
-        self._cell_id += 1
-        cid = self._cell_id
-
-        self._cell_sources[cid] = source
-        self._active_source = source
-
+        cid = self._cell_id + 1
         self._send_control({
             "type": "run_cell", "cell_id": cid, "source": source,
             "execution_context": execution_context,
         })
+        # The loop handles the worker's messages only after this method returns.
+        self._output = _CellOutput(_CELL_LIMIT - _json_size(source))
+        self._last_exc = None
+        self._running = True
+        self._cell_done = asyncio.Event()
+        self._cell_id = self._active_cid = cid
+        self._cell_sources[cid] = source
+        self._active_source = source
         return cid
 
     async def wait_cell(self, cid: int, timeout: Optional[float] = None) -> Dict[str, object]:
@@ -484,9 +484,14 @@ class AsyncInterpreterRunner:
             self._control.close()
 
     def _terminate_process(self) -> None:
-        """Stop the worker process; ``close()`` closes the pipes once this returns."""
+        """Stop the worker process. An idle one has been asked to close and exits by itself."""
         if self._proc is None:
             return
+        if not self._running:
+            try:
+                self._proc.wait(timeout=_EXIT_TIMEOUT_SECONDS)
+            except subprocess.TimeoutExpired:
+                pass
         if self._isolated_process_group:
             if self._process_group_closed:
                 return

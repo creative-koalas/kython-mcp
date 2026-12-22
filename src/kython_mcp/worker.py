@@ -1,3 +1,4 @@
+import contextlib
 import json
 import os
 import queue
@@ -112,7 +113,6 @@ def _displayhook(value):
 
 def _run_cell(cell_id: int, source: str, execution_context: str | None = None) -> None:
     cell_idle.clear()
-    _send({"type": "cell_start", "cell_id": cell_id})
     t0 = time.perf_counter()
     exc_text = None
 
@@ -133,6 +133,11 @@ def _run_cell(cell_id: int, source: str, execution_context: str | None = None) -
         exc_text = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
     finally:
         os.environ.pop("WORKSPACE_EXECUTION_CONTEXT", None)
+
+    # The cell may have replaced either stream with a buffered one.
+    for stream in (sys.stdout, sys.stderr):
+        with contextlib.suppress(BaseException):
+            stream.flush()
 
     # A forked child can return from exec() too. Only the original worker
     # can complete this cell or wait for the next one.
@@ -202,5 +207,4 @@ if __name__ == "__main__":
     sys.stderr.reconfigure(encoding="utf-8", errors="surrogateescape")
     sys.displayhook = _displayhook
     sys.stdin = _QueueReader(stdin_queue)
-    with _control:
-        main()
+    main()

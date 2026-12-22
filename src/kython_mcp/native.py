@@ -28,8 +28,8 @@ from .utils import precheck_syntax
 logger = logging.getLogger(__name__)
 
 # Teardown is bounded: a wedged interpreter must never take the event loop with it.
-# Keep this well above the runner's own worst case (one reader poll + the terminate
-# wait, ~1.2s) so it only ever fires for a genuinely wedged teardown.
+# Keep this well above the runner's own worst case (one reader poll, the interpreter's
+# own exit and the terminate waits, ~7.3s) so it only fires for a wedged teardown.
 SESSION_TEARDOWN_TIMEOUT_SECONDS = 10.0
 
 
@@ -243,6 +243,11 @@ class NativePythonService:
                 "SESSION_BUSY",
                 "The Python session is already running a cell.",
                 retryable=True,
+            ) from exc
+        except OSError as exc:
+            raise PythonSessionError(
+                "SESSION_NOT_FOUND",
+                "The interpreter of this Python session has exited; this source did not run.",
             ) from exc
         if wait_seconds <= 0:
             return _cell_snapshot(session, cell_id)

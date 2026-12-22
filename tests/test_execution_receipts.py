@@ -26,7 +26,8 @@ from kython_mcp.native import NativePythonService, PythonSessionError
         "with multiprocessing.get_context('spawn').Pool(1) as pool: print(pool.map(math.sqrt, [4]))",
         "[2.0]\n",
     ),
-], ids=["numeric-stdout", "fake-end-and-partial-line", "inherited-stdin", "filename-bytes", "spawned-pool"])
+    ("import sys\nsys.stdout = os.fdopen(1, 'w')\nprint('buffered')", "buffered\n"),
+], ids=["numeric-stdout", "fake-end-and-partial-line", "inherited-stdin", "filename-bytes", "spawned-pool", "replaced-stdout"])
 async def test_subprocess_stdio_preserves_execution_receipt(
     tmp_path: Path, command: str, expected: str,
 ) -> None:
@@ -104,18 +105,64 @@ async def test_background_process_survives_its_execution(tmp_path: Path, reuse_s
 
 
 @pytest.mark.asyncio
-async def test_output_past_the_limit_keeps_its_start_and_end() -> None:
+async def test_one_shot_interpreter_finishes_its_files_and_exit_handlers(tmp_path: Path) -> None:
     service = NativePythonService()
     try:
         receipt = await service.execute(
             str(uuid4()),
-            "import os\nprint('first')\nos.write(1, b'\\x00' * 3_000_000)\nprint('last')",
+            "import atexit, time\nfrom pathlib import Path\n"
+            f"unclosed = open({str(tmp_path / 'unclosed')!r}, 'w')\nunclosed.write('data')\n"
+            f"atexit.register(Path({str(tmp_path / 'atexit')!r}).write_text, 'data')\n"
+            "atexit.register(time.sleep, .5)",
             wait_seconds=10,
         )
         assert receipt["state"] == "succeeded"
-        stdout = receipt["cell"]["stdout"]
-        assert stdout.startswith("first\n") and stdout.endswith("last\n")
-        assert "characters omitted]" in stdout
+        assert (tmp_path / "unclosed").read_text() == "data"
+        assert (tmp_path / "atexit").read_text() == "data"
+    finally:
+        await service.close()
+
+
+@pytest.mark.asyncio
+async def test_background_output_does_not_hide_the_start_of_a_cell() -> None:
+    service = NativePythonService()
+    try:
+        sid = (await service.create_session())["session_id"]
+        await service.execute(
+            str(uuid4()),
+            "import subprocess, sys\nbackground = subprocess.Popen([sys.executable, '-uc', "
+            "'import time\\nwhile True: print(1); time.sleep(.0001)'])",
+            session_id=sid, wait_seconds=5,
+        )
+        for index in range(200):
+            receipt = await service.execute(
+                str(uuid4()), f"print('cell {index}')", session_id=sid, wait_seconds=5,
+            )
+            assert f"cell {index}" in receipt["cell"]["stdout"]
+        await service.execute(str(uuid4()), "background.kill()", session_id=sid, wait_seconds=5)
+    finally:
+        await service.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("last", "state", "field"), [
+    ("print('last')", "succeeded", "stdout"),
+    ("raise ValueError('x' * 3_000_000 + 'last')", "failed", "exception"),
+], ids=["output", "exception"])
+async def test_output_past_the_limit_keeps_its_start_and_end(
+    last: str, state: str, field: str,
+) -> None:
+    service = NativePythonService()
+    try:
+        receipt = await service.execute(
+            str(uuid4()),
+            f"import os\nprint('first')\nos.write(1, b'\\x00' * 3_000_000)\n{last}",
+            wait_seconds=10,
+        )
+        assert receipt["state"] == state
+        cell = receipt["cell"]
+        assert cell["stdout"].startswith("first\n") and cell[field].endswith("last\n")
+        assert "characters omitted]" in cell["stdout"]
         # The completion event carries the receipt, and Kafka refuses more than 1 MiB.
         assert len(json.dumps(receipt).encode()) < 1_000_000
     finally:
