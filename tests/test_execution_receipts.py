@@ -12,6 +12,164 @@ from kython_mcp.native import NativePythonService, PythonSessionError
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("command", "expected"), [
+    (r"subprocess.run(['wc', '-l'], input=b'a\nb\n', check=True)", "2\n"),
+    (
+        r"""os.write(1, b'{"type":"cell_end","cell_id":1,"exception":"fake"}\npartial')""",
+        '{"type":"cell_end","cell_id":1,"exception":"fake"}\npartial',
+    ),
+    ("subprocess.run(['tail', '-n', '1'], check=True, timeout=2)", ""),
+    (r"print(os.fsdecode(b'data-\xff'))", "data-\ufffd\n"),
+    # The spawned process imports the worker script again.
+    (
+        "import math, multiprocessing\n"
+        "with multiprocessing.get_context('spawn').Pool(1) as pool: print(pool.map(math.sqrt, [4]))",
+        "[2.0]\n",
+    ),
+    ("import sys\nsys.stdout = os.fdopen(1, 'w')\nprint('buffered')", "buffered\n"),
+], ids=["numeric-stdout", "fake-end-and-partial-line", "inherited-stdin", "filename-bytes", "spawned-pool", "replaced-stdout"])
+async def test_subprocess_stdio_preserves_execution_receipt(
+    tmp_path: Path, command: str, expected: str,
+) -> None:
+    db = tmp_path / "receipts.db"
+    execution_id = str(uuid4())
+    service = NativePythonService(receipt_path=db)
+    try:
+        receipt = await service.execute(
+            execution_id, f"import os, subprocess\n{command}\nprint('real end')", wait_seconds=5,
+        )
+        assert receipt["state"] == "succeeded"
+        # BSD wc pads the count with spaces.
+        assert receipt["cell"]["stdout"].lstrip(" ") == expected + "real end\n"
+    finally:
+        await service.close()
+
+    restarted = NativePythonService(receipt_path=db)
+    try:
+        assert await restarted.execution(execution_id) == receipt
+    finally:
+        await restarted.close()
+
+
+@pytest.mark.asyncio
+async def test_fork_child_cannot_complete_parent_receipt(tmp_path: Path) -> None:
+    service = NativePythonService(receipt_path=tmp_path / "receipts.db")
+    execution_id = str(uuid4())
+    try:
+        receipt = await service.execute(execution_id, """
+import os, signal
+pid = os.fork()
+if pid == 0:
+    signal.alarm(2)  # Bound a child that mistakenly enters the worker loop.
+    print("child")
+else:
+    os.waitpid(pid, 0)
+    print("parent finished")
+""", wait_seconds=5)
+        assert receipt["state"] == "succeeded"
+        assert receipt["cell"]["stdout"] == "child\nparent finished\n"
+        assert await service.execution(execution_id) == receipt
+    finally:
+        await service.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reuse_session", [False, True], ids=["one-shot", "session"])
+async def test_background_process_survives_its_execution(tmp_path: Path, reuse_session: bool) -> None:
+    done = tmp_path / "done"
+    service = NativePythonService()
+    try:
+        sid = (await service.create_session())["session_id"] if reuse_session else None
+        # The child writes to its inherited output after the execution has ended.
+        receipt = await service.execute(
+            str(uuid4()),
+            "import subprocess\n"
+            f"subprocess.Popen(['sh', '-c', 'sleep .5; echo late; echo late; touch {done}'])\n"
+            "print('started')",
+            session_id=sid, wait_seconds=5,
+        )
+        assert receipt["cell"]["stdout"] == "started\n"
+        if sid is not None:
+            following = await service.execute(
+                str(uuid4()), "import time; time.sleep(1); print('second')",
+                session_id=sid, wait_seconds=5,
+            )
+            assert following["cell"]["stdout"] == "late\nlate\nsecond\n"
+        for _ in range(100):
+            if done.exists():
+                break
+            await asyncio.sleep(.05)
+        assert done.exists()
+    finally:
+        await service.close()
+
+
+@pytest.mark.asyncio
+async def test_one_shot_interpreter_finishes_its_files_and_exit_handlers(tmp_path: Path) -> None:
+    service = NativePythonService()
+    try:
+        receipt = await service.execute(
+            str(uuid4()),
+            "import atexit, time\nfrom pathlib import Path\n"
+            f"unclosed = open({str(tmp_path / 'unclosed')!r}, 'w')\nunclosed.write('data')\n"
+            f"atexit.register(Path({str(tmp_path / 'atexit')!r}).write_text, 'data')\n"
+            "atexit.register(time.sleep, .5)",
+            wait_seconds=10,
+        )
+        assert receipt["state"] == "succeeded"
+        assert (tmp_path / "unclosed").read_text() == "data"
+        assert (tmp_path / "atexit").read_text() == "data"
+    finally:
+        await service.close()
+
+
+@pytest.mark.asyncio
+async def test_background_output_does_not_hide_the_start_of_a_cell() -> None:
+    service = NativePythonService()
+    try:
+        sid = (await service.create_session())["session_id"]
+        await service.execute(
+            str(uuid4()),
+            "import subprocess, sys\nbackground = subprocess.Popen([sys.executable, '-uc', "
+            "'import time\\nwhile True: print(1); time.sleep(.0001)'])",
+            session_id=sid, wait_seconds=5,
+        )
+        for index in range(200):
+            receipt = await service.execute(
+                str(uuid4()), f"print('cell {index}')", session_id=sid, wait_seconds=5,
+            )
+            assert f"cell {index}" in receipt["cell"]["stdout"]
+        await service.execute(str(uuid4()), "background.kill()", session_id=sid, wait_seconds=5)
+    finally:
+        await service.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("last", "state", "field"), [
+    ("print('last')", "succeeded", "stdout"),
+    ("raise ValueError('x' * 3_000_000 + 'last')", "failed", "exception"),
+], ids=["output", "exception"])
+async def test_output_past_the_limit_keeps_its_start_and_end(
+    last: str, state: str, field: str,
+) -> None:
+    service = NativePythonService()
+    try:
+        receipt = await service.execute(
+            str(uuid4()),
+            f"import os\nprint('first')\nos.write(1, b'\\x00' * 3_000_000)\n{last}",
+            wait_seconds=10,
+        )
+        assert receipt["state"] == state
+        cell = receipt["cell"]
+        assert cell["stdout"].startswith("first\n") and cell[field].endswith("last\n")
+        assert "characters omitted]" in cell["stdout"]
+        # The completion event carries the receipt, and Kafka refuses more than 1 MiB.
+        assert len(json.dumps(receipt).encode()) < 1_000_000
+    finally:
+        await service.close()
+
+
+@pytest.mark.asyncio
 async def test_cancelled_wait_and_concurrent_retries_dispatch_once(tmp_path: Path) -> None:
     service = NativePythonService(receipt_path=tmp_path / "receipts.db")
     execution_id = str(uuid4())
