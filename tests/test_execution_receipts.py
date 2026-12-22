@@ -20,7 +20,13 @@ from kython_mcp.native import NativePythonService, PythonSessionError
     ),
     ("subprocess.run(['tail', '-n', '1'], check=True, timeout=2)", ""),
     (r"print(os.fsdecode(b'data-\xff'))", "data-\ufffd\n"),
-], ids=["numeric-stdout", "fake-end-and-partial-line", "inherited-stdin", "filename-bytes"])
+    # The spawned process imports the worker script again.
+    (
+        "import math, multiprocessing\n"
+        "with multiprocessing.get_context('spawn').Pool(1) as pool: print(pool.map(math.sqrt, [4]))",
+        "[2.0]\n",
+    ),
+], ids=["numeric-stdout", "fake-end-and-partial-line", "inherited-stdin", "filename-bytes", "spawned-pool"])
 async def test_subprocess_stdio_preserves_execution_receipt(
     tmp_path: Path, command: str, expected: str,
 ) -> None:
@@ -67,29 +73,51 @@ else:
 
 
 @pytest.mark.asyncio
-async def test_reused_session_does_not_mix_output_between_receipts(tmp_path: Path) -> None:
-    service = NativePythonService(receipt_path=tmp_path / "receipts.db")
+@pytest.mark.parametrize("reuse_session", [False, True], ids=["one-shot", "session"])
+async def test_background_process_survives_its_execution(tmp_path: Path, reuse_session: bool) -> None:
+    done = tmp_path / "done"
+    service = NativePythonService()
     try:
-        sid = (await service.create_session())["session_id"]
-        first = await service.execute(
+        sid = (await service.create_session())["session_id"] if reuse_session else None
+        # The child writes to its inherited output after the execution has ended.
+        receipt = await service.execute(
             str(uuid4()),
-            "import subprocess, sys\n"
-            "child = subprocess.Popen([sys.executable, '-c', \"input(); print('late')\"], "
-            "stdin=subprocess.PIPE, text=True)\n"
-            "print('first')",
+            "import subprocess\n"
+            f"subprocess.Popen(['sh', '-c', 'sleep .5; echo late; echo late; touch {done}'])\n"
+            "print('started')",
             session_id=sid, wait_seconds=5,
         )
-        assert first["cell"]["stdout"] == "first\n"
-        # Release the first cell's child only once the next cell is running.
-        eid = str(uuid4())
-        pending = await service.execute(
-            eid, "child.communicate('go\\n', timeout=2)\nprint('second')",
-            session_id=sid, wait_seconds=0,
+        assert receipt["cell"]["stdout"] == "started\n"
+        if sid is not None:
+            following = await service.execute(
+                str(uuid4()), "import time; time.sleep(1); print('second')",
+                session_id=sid, wait_seconds=5,
+            )
+            assert following["cell"]["stdout"] == "late\nlate\nsecond\n"
+        for _ in range(100):
+            if done.exists():
+                break
+            await asyncio.sleep(.05)
+        assert done.exists()
+    finally:
+        await service.close()
+
+
+@pytest.mark.asyncio
+async def test_output_past_the_limit_keeps_its_start_and_end() -> None:
+    service = NativePythonService()
+    try:
+        receipt = await service.execute(
+            str(uuid4()),
+            "import os\nprint('first')\nos.write(1, b'\\x00' * 3_000_000)\nprint('last')",
+            wait_seconds=10,
         )
-        assert pending["cell"]["stdout"] == ""
-        done = await service.execution(eid, wait_seconds=5)
-        assert done["state"] == "succeeded"
-        assert done["cell"]["stdout"] == "second\n"
+        assert receipt["state"] == "succeeded"
+        stdout = receipt["cell"]["stdout"]
+        assert stdout.startswith("first\n") and stdout.endswith("last\n")
+        assert "characters omitted]" in stdout
+        # The completion event carries the receipt, and Kafka refuses more than 1 MiB.
+        assert len(json.dumps(receipt).encode()) < 1_000_000
     finally:
         await service.close()
 

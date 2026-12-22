@@ -7,10 +7,7 @@ import sys
 import threading
 import time
 import traceback
-from contextlib import ExitStack
 
-_control = socket.socket(fileno=int(sys.argv.pop()))
-_control.set_inheritable(False)
 _send_lock = threading.Lock()
 
 
@@ -21,31 +18,10 @@ def _detach_control() -> None:
         os.close(_control.detach())
 
 
-os.register_at_fork(after_in_child=_detach_control)
-
-
-def _send(msg: dict, fds: tuple[int, ...] = ()) -> None:
+def _send(msg: dict) -> None:
     frame = (json.dumps(msg, ensure_ascii=False) + "\n").encode("utf-8", errors="replace")
     with _send_lock:
-        if fds:
-            sent = socket.send_fds(_control, [frame], fds)
-            frame = frame[sent:]
-        if frame:
-            _control.sendall(frame)
-
-
-def _start_cell(cell_id: int) -> None:
-    # A background process retains the old write ends. It cannot contribute
-    # output to a later cell even if the same interpreter is reused.
-    with ExitStack() as pipes:
-        readers = []
-        for target in (1, 2):
-            read_fd, write_fd = os.pipe()
-            pipes.callback(os.close, read_fd)
-            pipes.callback(os.close, write_fd)
-            os.dup2(write_fd, target)
-            readers.append(read_fd)
-        _send({"type": "cell_start", "cell_id": cell_id}, tuple(readers))
+        _control.sendall(frame)
 
 
 class _QueueReader:
@@ -127,11 +103,6 @@ cell_idle = threading.Event()
 cell_idle.set()
 _globals = {"__name__": "__main__", "__package__": None}
 
-# The runner starts Python with -u. Python, native code and subprocesses
-# write to the same pipes in order, without taking the control channel lock.
-sys.stdout.reconfigure(encoding="utf-8", errors="surrogateescape")
-sys.stderr.reconfigure(encoding="utf-8", errors="surrogateescape")
-
 
 def _displayhook(value):
     if value is None or _control.fileno() < 0:
@@ -139,13 +110,9 @@ def _displayhook(value):
     _send({"type": "result", "repr": repr(value)})
 
 
-sys.displayhook = _displayhook
-sys.stdin = _QueueReader(stdin_queue)
-
-
 def _run_cell(cell_id: int, source: str, execution_context: str | None = None) -> None:
     cell_idle.clear()
-    _start_cell(cell_id)
+    _send({"type": "cell_start", "cell_id": cell_id})
     t0 = time.perf_counter()
     exc_text = None
 
@@ -223,6 +190,17 @@ def main() -> None:
         _run_cell(int(msg.get("cell_id")), msg.get("source", ""), msg.get("execution_context"))
 
 
+# multiprocessing and joblib import this file again in the processes they spawn.
+# Those must not take over the control channel or the standard streams.
 if __name__ == "__main__":
+    _control = socket.socket(fileno=int(sys.argv.pop()))
+    _control.set_inheritable(False)
+    os.register_at_fork(after_in_child=_detach_control)
+    # The runner starts Python with -u. Python, native code and subprocesses
+    # write to the same pipes in order, without taking the control channel lock.
+    sys.stdout.reconfigure(encoding="utf-8", errors="surrogateescape")
+    sys.stderr.reconfigure(encoding="utf-8", errors="surrogateescape")
+    sys.displayhook = _displayhook
+    sys.stdin = _QueueReader(stdin_queue)
     with _control:
         main()

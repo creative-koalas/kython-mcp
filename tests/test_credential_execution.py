@@ -279,4 +279,8 @@ async def test_isolated_close_closes_pipes_on_killpg_eperm_and_wait_timeout(
     assert proc.poll() is not None
     assert runner._control.fileno() == -1
     assert not runner._reader.is_alive()
-    assert proc.stdin is proc.stdout is proc.stderr is None
+    for _ in range(100):
+        if proc.stdout.closed and proc.stderr.closed:
+            break
+        await asyncio.sleep(.01)
+    assert proc.stdout.closed and proc.stderr.closed
