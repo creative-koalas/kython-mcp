@@ -14,6 +14,7 @@ import subprocess
 import threading
 import time
 from collections import Counter, deque
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from typing import IO, Dict, List, Optional
@@ -326,7 +327,7 @@ class AsyncInterpreterRunner:
             "execution_context": execution_context,
         })
         # The loop handles the worker's messages only after this method returns.
-        self._output = _CellOutput(_CELL_LIMIT - _json_size(source))
+        self._output = _CellOutput(max(0, _CELL_LIMIT - _json_size(source)))
         self._last_exc = None
         self._running = True
         self._cell_done = asyncio.Event()
@@ -470,9 +471,14 @@ class AsyncInterpreterRunner:
 
         The caller bounds the *wait*, not the work: ``asyncio.wait_for`` can stop waiting,
         but the teardown thread finishes on its own — a pipe close or a process wait has
-        nothing cancellable in it.
+        nothing cancellable in it. It has a thread of its own: waiting for interpreters to
+        exit would keep the host's shared pool from its other work.
         """
-        await asyncio.to_thread(self.close)
+        executor = ThreadPoolExecutor(1)
+        try:
+            await self._loop.run_in_executor(executor, self.close)
+        finally:
+            executor.shutdown(wait=False)
 
     def close(self):
         """Stop the polling reader before closing any descriptors it uses."""

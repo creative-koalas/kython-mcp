@@ -135,9 +135,9 @@ def _run_cell(cell_id: int, source: str, execution_context: str | None = None) -
         os.environ.pop("WORKSPACE_EXECUTION_CONTEXT", None)
 
     # The cell may have replaced either stream with a buffered one.
-    for stream in (sys.stdout, sys.stderr):
+    for stream in ("stdout", "stderr"):
         with contextlib.suppress(BaseException):
-            stream.flush()
+            getattr(sys, stream).flush()
 
     # A forked child can return from exec() too. Only the original worker
     # can complete this cell or wait for the next one.
