@@ -106,6 +106,11 @@ class NativePythonService:
         self._completion_tasks: dict[str, asyncio.Task[None]] = {}
         self._execution_cleanups: dict[str, _ExecutionCleanup] = {}
 
+    @property
+    def has_active_executions(self) -> bool:
+        """Whether an accepted execution still needs this process, including cleanup."""
+        return bool(self._submitting or self._completion_tasks)
+
     async def close(self) -> None:
         tasks = list(self._completion_tasks.values())
         for task in tasks:

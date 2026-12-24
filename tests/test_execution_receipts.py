@@ -198,10 +198,13 @@ async def test_restart_keeps_completed_receipt_and_never_replays_uncertain_work(
     service = NativePythonService(receipt_path=db)
     completed_id, running_id = str(uuid4()), str(uuid4())
     await service.execute(completed_id, "print('done')", wait_seconds=2)
+    assert not service.has_active_executions
     source = "import time\ntime.sleep(30)"
     await service.execute(running_id, source, wait_seconds=0)
+    assert service.has_active_executions
     await service.close()
     restarted = NativePythonService(receipt_path=db)
+    assert not restarted.has_active_executions
     assert (await restarted.execution(completed_id))["state"] == "succeeded"
     assert (await restarted.execute(running_id, source))["state"] == "unknown"
     unknown_interrupt = await restarted.interrupt_execution(running_id)
