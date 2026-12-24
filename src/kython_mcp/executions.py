@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import json
+import logging
 import sqlite3
 from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
 from typing import Any
+
+logger = logging.getLogger(__name__)
 
 
 class ExecutionState(StrEnum):
@@ -197,37 +200,85 @@ def project_session_snapshot(
 
 class ExecutionStore:
     def __init__(self, path: Path | None) -> None:
-        if path is not None:
-            path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        self._db = sqlite3.connect(str(path) if path else ":memory:")
-        self._db.execute("PRAGMA synchronous=FULL")
-        self._db.execute(
-            "CREATE TABLE IF NOT EXISTS executions "
-            "(id TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, receipt TEXT NOT NULL)"
-        )
-        self._db.execute(
+        self._path = path
+        self._db: sqlite3.Connection | None = None
+        self._table_ready = False
+        self._reconciled = False
+        self._ready = False
+        try:
+            self._initialize()
+        except (OSError, sqlite3.Error) as exc:
+            logger.warning("event=execution_store_init_degraded error=%s", type(exc).__name__)
+
+    def _initialize(self, *, reopen: bool = False) -> None:
+        if self._ready:
+            return
+        if reopen and self._path is not None and self._db is not None:
+            self._path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            fresh = sqlite3.connect(str(self._path))
+            try:
+                self._prepare_connection(fresh)
+                self._reconcile_connection(fresh)
+            except BaseException:
+                fresh.close()
+                raise
+            old = self._db
+            self._db = fresh
+            old.close()
+            self._table_ready = True
+            self._reconciled = True
+            self._ready = True
+            return
+        if self._db is None:
+            if self._path is not None:
+                self._path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            self._db = sqlite3.connect(str(self._path) if self._path else ":memory:")
+        self._prepare_connection(self._db)
+        if not self._reconciled:
+            # A new owner cannot infer whether the previous worker produced effects.
+            self._reconcile_connection(self._db)
+            self._reconciled = True
+        self._ready = True
+
+    def _prepare_connection(self, db: sqlite3.Connection) -> None:
+        db.execute("PRAGMA synchronous=FULL")
+        has_table = db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'executions'"
+        ).fetchone() is not None
+        if not has_table:
+            db.execute(
+                "CREATE TABLE IF NOT EXISTS executions "
+                "(id TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, receipt TEXT NOT NULL)"
+            )
+        if db is self._db:
+            self._table_ready = True
+        db.execute(
             "CREATE INDEX IF NOT EXISTS idx_executions_session_id "
             "ON executions (json_extract(receipt, '$.cell.session_id')) "
             "WHERE json_extract(receipt, '$.cell.session_id') IS NOT NULL"
         )
-        # A new owner cannot infer whether the previous worker produced effects.
-        self.reconcile_inflight_receipts()
 
     def reconcile_inflight_receipts(self) -> int:
         """Mark durable in-flight receipts unknown when no live worker owns them."""
+        if self._db is None or not self._table_ready:
+            return 0
+        return self._reconcile_connection(self._db)
+
+    @staticmethod
+    def _reconcile_connection(db: sqlite3.Connection) -> int:
         inflight = tuple(sorted(INFLIGHT_RECEIPT_STATES))
         placeholders = ", ".join("?" for _ in inflight)
-        rows = self._db.execute(
+        rows = db.execute(
             f"SELECT id, receipt FROM executions "
             f"WHERE json_extract(receipt, '$.state') IN ({placeholders})",
             inflight,
         ).fetchall()
         reconciled = 0
-        with self._db:
+        with db:
             for execution_id, raw in rows:
                 receipt = json.loads(raw)
                 if mark_receipt_unknown(receipt):
-                    self._db.execute(
+                    db.execute(
                         "UPDATE executions SET receipt = ? WHERE id = ?",
                         (json.dumps(receipt), execution_id),
                     )
@@ -235,6 +286,8 @@ class ExecutionStore:
         return reconciled
 
     def reserve(self, execution_id: str, fingerprint: str, receipt: dict[str, Any]) -> bool:
+        self._initialize(reopen=True)
+        assert self._db is not None
         with self._db:
             cursor = self._db.execute(
                 "INSERT OR IGNORE INTO executions VALUES (?, ?, ?)",
@@ -243,13 +296,22 @@ class ExecutionStore:
         return cursor.rowcount == 1
 
     def get(self, execution_id: str) -> tuple[str, dict[str, Any]] | None:
+        if self._db is None or not self._table_ready:
+            return None
         row = self._db.execute(
             "SELECT fingerprint, receipt FROM executions WHERE id = ?", (execution_id,)
         ).fetchone()
-        return (str(row[0]), json.loads(row[1])) if row else None
+        if not row:
+            return None
+        receipt = json.loads(row[1])
+        if not self._reconciled:
+            mark_receipt_unknown(receipt)
+        return (str(row[0]), receipt)
 
     def find_by_session(self, session_id: str) -> dict[int, tuple[str, str, dict[str, Any]]]:
         """Return persisted receipts indexed by cell_id for one explicit session."""
+        if self._db is None or not self._table_ready:
+            return {}
         rows = self._db.execute(
             "SELECT id, fingerprint, receipt FROM executions "
             "WHERE json_extract(receipt, '$.cell.session_id') = ? "
@@ -259,6 +321,8 @@ class ExecutionStore:
         by_cell: dict[int, tuple[str, str, dict[str, Any]]] = {}
         for execution_id, fingerprint, raw in rows:
             receipt = json.loads(raw)
+            if not self._reconciled:
+                mark_receipt_unknown(receipt)
             cell = receipt.get("cell")
             if not isinstance(cell, dict) or cell.get("session_id") != session_id:
                 continue
@@ -268,6 +332,8 @@ class ExecutionStore:
         return by_cell
 
     def update(self, execution_id: str, receipt: dict[str, Any]) -> None:
+        self._initialize(reopen=True)
+        assert self._db is not None
         with self._db:
             self._db.execute(
                 "UPDATE executions SET receipt = ? WHERE id = ?",
@@ -275,4 +341,6 @@ class ExecutionStore:
             )
 
     def close(self) -> None:
-        self._db.close()
+        if self._db is not None:
+            self._db.close()
+            self._db = None
