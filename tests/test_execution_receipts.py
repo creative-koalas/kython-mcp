@@ -515,3 +515,86 @@ async def test_owned_receipt_and_transient_proof_survive_upgrade(tmp_path: Path)
         ) == original
     finally:
         await restarted.close()
+
+
+@pytest.mark.asyncio
+async def test_startup_degrades_when_receipt_dir_unwritable_and_refuses_unpersisted_reserve(
+    tmp_path: Path,
+) -> None:
+    ro_dir = tmp_path / "readonly"
+    ro_dir.mkdir(mode=0o700)
+    db = ro_dir / "nested" / "receipts.db"
+    ro_dir.chmod(0o500)
+    service = NativePythonService(receipt_path=db)
+    try:
+        # Process boots without crashing; reading unknown ID returns not found.
+        with pytest.raises(PythonSessionError, match="not found"):
+            await service.execution(str(uuid4()))
+
+        # Reserve must never swallow storage errors or execute user code unpersisted.
+        marker = tmp_path / "should-not-run"
+        with pytest.raises((OSError, sqlite3.Error)):
+            await service.execute(
+                str(uuid4()),
+                f"open({str(marker)!r}, 'w').write('ran')",
+                wait_seconds=2,
+            )
+        assert not marker.exists()
+
+        # Once storage becomes writable again, execution recovers without a restart.
+        ro_dir.chmod(0o700)
+        execution_id = str(uuid4())
+        receipt = await service.execute(execution_id, "print('recovered')", wait_seconds=5)
+        assert receipt["state"] == "succeeded"
+        assert receipt["cell"]["stdout"] == "recovered\n"
+    finally:
+        ro_dir.chmod(0o700)
+        await service.close()
+
+
+@pytest.mark.asyncio
+async def test_startup_degrades_on_readonly_existing_db_without_replaying_inflight_work(
+    tmp_path: Path,
+) -> None:
+    db_dir = tmp_path / "state"
+    db_dir.mkdir(mode=0o700)
+    db = db_dir / "receipts.db"
+    completed_id, running_id = str(uuid4()), str(uuid4())
+    source = "import time\ntime.sleep(30)"
+    first = NativePythonService(receipt_path=db)
+    try:
+        await first.execute(completed_id, "print('done')", wait_seconds=5)
+        await first.execute(running_id, source, wait_seconds=0)
+    finally:
+        await first.close()
+
+    # Make the existing SQLite database read-only so startup reconcile UPDATE fails.
+    db.chmod(0o400)
+    db_dir.chmod(0o500)
+    restarted = NativePythonService(receipt_path=db)
+    try:
+        assert (await restarted.execution(completed_id))["state"] == "succeeded"
+        # Unreconciled in-flight receipt must surface as unknown and never replay.
+        assert (await restarted.execution(running_id))["state"] == "unknown"
+        assert (await restarted.execute(running_id, source))["state"] == "unknown"
+
+        # New executions still fail closed because reserve() cannot write durably.
+        with pytest.raises((OSError, sqlite3.Error)):
+            await restarted.execute(str(uuid4()), "print('blocked')", wait_seconds=2)
+
+        # Restoring writability reconciles on-disk receipts and resumes normal execution.
+        db_dir.chmod(0o700)
+        db.chmod(0o600)
+        new_id = str(uuid4())
+        receipt = await restarted.execute(new_id, "print('ok')", wait_seconds=5)
+        assert receipt["state"] == "succeeded"
+        with sqlite3.connect(db) as conn:
+            stored = json.loads(
+                conn.execute("SELECT receipt FROM executions WHERE id = ?", (running_id,)).fetchone()[0]
+            )
+        assert stored["state"] == "unknown" and stored["cell"] is None
+    finally:
+        db_dir.chmod(0o700)
+        if db.exists():
+            db.chmod(0o600)
+        await restarted.close()
